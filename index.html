@@ -23,6 +23,21 @@ p{line-height:1.5}
 .chips a,button.chip,select{background:var(--card);color:inherit;border:0;border-radius:16px;padding:8px 12px;font-size:14px;text-decoration:none}
 #sug a{display:block;padding:10px 16px;color:inherit;text-decoration:none;border-bottom:1px solid var(--card)}
 label{font-size:14px}label input{flex:none}
+:root[data-theme=light]{color-scheme:light;--bg:#fff;--fg:#1f1f1f;--mute:#666;--card:#eee}
+:root[data-theme=dark]{color-scheme:dark;--bg:#121212;--fg:#eee;--mute:#999;--card:#242424}
+:root[data-theme=black]{color-scheme:dark;--bg:#000;--fg:#eee;--mute:#999;--card:#161616}
+:root[data-theme=sepia]{color-scheme:light;--bg:#f4ecd8;--fg:#433422;--mute:#7a6a55;--card:#e6dabd}
+:root[data-theme=nord]{color-scheme:dark;--bg:#2e3440;--fg:#eceff4;--mute:#a7b1c2;--card:#3b4252}
+:root[data-theme=dracula]{color-scheme:dark;--bg:#282a36;--fg:#f8f8f2;--mute:#a4adcf;--card:#44475a}
+:root[data-theme=ocean]{color-scheme:dark;--bg:#0b1c2c;--fg:#e3f2fd;--mute:#8fb3d1;--card:#15324b}
+:root[data-theme=forest]{color-scheme:dark;--bg:#101c14;--fg:#e8f5e9;--mute:#97b59d;--card:#1f3326}
+:root[data-theme=rose]{color-scheme:light;--bg:#fff0f3;--fg:#4a1f2a;--mute:#8c5965;--card:#fbd9e0}
+summary{margin:20px 0 8px;font-size:18px;font-weight:bold;cursor:pointer}
+.row.grid{flex-wrap:wrap;overflow:visible}
+.tabs{display:flex;gap:8px;margin:16px 0}.tabs button{flex:1;padding:10px 4px}
+.sk{display:flex;flex-wrap:wrap;gap:10px;margin-top:20px}
+.sk div{width:112px;height:168px;border-radius:10px;background:var(--card);animation:pulse 1s infinite alternate}
+@keyframes pulse{to{opacity:.4}}
 button.chip.clear{display:block;margin:24px 0 0;background:transparent;border:1px solid #d9534f;color:#d9534f}
 footer{display:flex;flex-wrap:wrap;gap:12px}footer p{flex-basis:100%}
 nav{display:flex;gap:8px;margin-bottom:12px}
@@ -37,6 +52,7 @@ button.on{background:#f5c542;color:#121212}
 <main id="out"></main>
 <footer><button id="key" type="button">Change API key</button>
 <button id="country" type="button">Streaming country</button>
+<select id="theme" aria-label="Theme"><option value="">System theme</option><option value="light">Light</option><option value="dark">Dark</option><option value="black">AMOLED black</option><option value="sepia">Sepia</option><option value="nord">Nord</option><option value="dracula">Dracula</option><option value="ocean">Ocean</option><option value="forest">Forest</option><option value="rose">Rose</option></select>
 <button id="export" type="button">Export backup</button>
 <button id="import" type="button">Import backup</button>
 <input id="file" type="file" accept=".json,application/json" hidden>
@@ -82,6 +98,7 @@ function el(tag, text, cls) {
 }
 
 const keyOf = it => it.type + '-' + it.id;
+const expanded = new Set();
 function row(title, items) {
   if (!items.length) return [];
   const seen = load('seen', {});
@@ -99,7 +116,25 @@ function row(title, items) {
     a.append(el('span', it.name), el('small', (seen[keyOf(it)] ? '✓ Seen · ' : '') + (it.sub || '')));
     box.append(a);
   }
-  return [el('h2', title), box];
+  const wrap = el('details'), id = location.hash + title;
+  wrap.open = !prefs.folded?.[title];
+  wrap.ontoggle = () => {
+    prefs.folded = { ...prefs.folded, [title]: !wrap.open };
+    save('prefs', prefs);
+  };
+  wrap.append(el('summary', title), box);
+  if (items.length > 3) {
+    const all = el('button', '', 'chip');
+    const paint = () => {
+      const on = expanded.has(id);
+      box.className = on ? 'row grid' : 'row';
+      all.textContent = on ? 'Show less' : 'See all (' + items.length + ')';
+    };
+    all.onclick = () => { expanded.has(id) ? expanded.delete(id) : expanded.add(id); paint(); };
+    paint();
+    wrap.append(all);
+  }
+  return [wrap];
 }
 
 const year = c => (c.release_date || c.first_air_date || '').slice(0, 4);
@@ -253,14 +288,24 @@ async function upcoming() {
 }
 
 async function home() {
-  const saved = [...await upcoming(), ...await watchlist(),
-    ...row('Following', Object.values(load('follow', {}))),
-    ...row('Seen', Object.values(load('seen', {})).reverse())];
+  const tab = prefs.tab || 'up';
+  const bar = el('div', '', 'tabs');
+  for (const [v, t] of [['up', 'Upcoming'], ['watch', 'Watchlist'], ['seen', 'Seen']]) {
+    const b = el('button', t, v === tab ? 'chip on' : 'chip');
+    b.onclick = () => { prefs.tab = v; save('prefs', prefs); route(); };
+    bar.append(b);
+  }
+  let body;
+  if (tab === 'up') body = [...await upcoming(), ...row('Following', Object.values(load('follow', {})))];
+  else if (tab === 'watch') body = await watchlist();
+  else body = row('Seen', Object.values(load('seen', {})).reverse());
+  if (!body.length) body = [el('p', tab === 'up' ? 'Follow actors or directors to see their new releases.' :
+    tab === 'watch' ? 'Your watchlist is empty.' : 'Nothing marked seen yet.')];
   const list = load('recent', []);
-  if (!list.length) return saved;
+  if (!list.length) return [bar, ...body];
   const clear = el('button', 'Clear history', 'chip clear');
   clear.onclick = () => { save('recent', []); route(); };
-  return [...saved, el('h2', 'Recent'), chips(list), clear];
+  return [bar, ...body, el('h2', 'Recent'), chips(list), clear];
 }
 function controls() {
   const box = el('div', '', 'chips');
@@ -301,20 +346,41 @@ function compareButton(type, id, name) {
   return box;
 }
 
-let run = 0, shown = '';
+let run = 0, shown = null, ready = false;
+const places = new Map();
+const rows = () => [...(document.querySelectorAll?.('.row') || [])];
+function skeleton() {
+  const box = el('div', '', 'sk');
+  for (let i = 0; i < 6; i++) box.append(el('div'));
+  return box;
+}
+function finish(nodes, back) {
+  const same = shown === location.hash;
+  const place = same || back ? places.get(location.hash) : null;
+  $('out').replaceChildren(...nodes);
+  shown = location.hash;
+  ready = true;
+  if (place) {
+    rows().forEach((r, i) => r.scrollLeft = place.x[i] || 0);
+    scrollTo(0, place.y);
+  } else if (!same) scrollTo(0, 0);
+  globalThis.history?.replaceState({ visited: true }, '');
+}
 async function route() {
   const mine = ++run;
   const [type, raw, extra] = location.hash.slice(1).split('/');
   const out = $('out');
   $('sug').replaceChildren();
+  const back = !!globalThis.history?.state?.visited;
+  if (ready) places.set(shown, { y: globalThis.scrollY || 0, x: rows().map(r => r.scrollLeft) });
   if (location.hash !== shown) pickGenre = pickDecade = '';
+  if (shown !== location.hash) { ready = false; out.replaceChildren(skeleton()); }
   if (!type) {
-    shown = ''; $('q').value = '';
+    $('q').value = '';
     const nodes = await home();
-    if (mine === run) out.replaceChildren(...nodes);
+    if (mine === run) finish(nodes, back);
     return;
   }
-  out.replaceChildren(el('p', 'Loading…'));
   try {
     let nodes;
     if (type === 'search') {
@@ -423,11 +489,7 @@ async function route() {
         ...seasons(raw, t.seasons),
         ...await watch(type, raw)];
     }
-    if (mine === run) {
-      out.replaceChildren(...nodes);
-      if (shown !== location.hash) scrollTo(0, 0);
-      shown = location.hash;
-    }
+    if (mine === run) finish(nodes, back);
   } catch (e) {
     if (mine === run) out.replaceChildren(el('p', e.message));
   }
@@ -466,7 +528,8 @@ $('country').onclick = () => {
   if (/^[A-Z]{2}$/.test(c || '')) { prefs.country = c; save('prefs', prefs); route(); }
 };
 $('back').onclick = () => history.back();
-$('home').onclick = () => { stopSuggest(); location.hash ? location.hash = '' : route(); };
+$('home').onclick = () => { stopSuggest(); if (location.hash) history.pushState(null, '', location.pathname + location.search);
+  route(); };
 $('share').onclick = async () => {
   try {
     if (navigator.share) await navigator.share({ title: 'Filmography', url: location.href });
@@ -490,11 +553,20 @@ $('file').onchange = async () => {
     if (!confirm('Replace your current lists with this backup?')) return;
     for (const k of Object.keys(shapes)) if (data[k]) save(k, data[k]);
     Object.assign(prefs, data.prefs);
+    theme();
+    $('theme').value = prefs.theme || '';
     route();
   } catch { alert('That is not a valid backup file.'); }
   finally { $('file').value = ''; }
 };
 if (globalThis.navigator?.serviceWorker) navigator.serviceWorker.register('sw.js').catch(() => {});
+function theme() {
+  if (document.documentElement) document.documentElement.dataset.theme = prefs.theme || '';
+}
+$('theme').value = prefs.theme || '';
+$('theme').onchange = () => { prefs.theme = $('theme').value; save('prefs', prefs); theme(); };
+theme();
+if (globalThis.history) history.scrollRestoration = 'manual';
 onhashchange = route;
 route();
 </script>
