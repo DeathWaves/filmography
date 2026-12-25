@@ -4,6 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Filmography</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<meta name="theme-color" content="#121212">
 <style>
 :root{color-scheme:light dark;--bg:#fff;--fg:#1f1f1f;--mute:#666;--card:#eee}
 @media(prefers-color-scheme:dark){:root{--bg:#121212;--fg:#eee;--mute:#999;--card:#242424}}
@@ -15,14 +18,20 @@ h2{margin:20px 0 8px;font-size:18px}
 .card{flex:0 0 112px;cursor:pointer;text-decoration:none;color:inherit;font-size:13px}
 .card img,.card .ph{width:112px;height:168px;object-fit:cover;border-radius:10px;background:var(--card);display:block}
 .card small{display:block;color:var(--mute)}
-p{line-height:1.5}footer{margin-top:32px;color:var(--mute);font-size:12px}
+p{line-height:1.5}
+.chips{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0}
+.chips a,button.chip,select{background:var(--card);color:inherit;border:0;border-radius:16px;padding:8px 12px;font-size:14px;text-decoration:none}
+#sug a{display:block;padding:10px 16px;color:inherit;text-decoration:none;border-bottom:1px solid var(--card)}
+label{font-size:14px}label input{flex:none}footer{margin-top:32px;color:var(--mute);font-size:12px}
 </style>
 </head>
 <body>
 <form id="f"><input id="q" type="search" placeholder="Actor, title or character" autocomplete="off"><button>Search</button></form>
+<div id="sug"></div>
 <main id="out"></main>
 <footer><button id="key" type="button">Change API key</button>
-<p>This product uses the TMDB API but is not endorsed or certified by TMDB.</p></footer>
+<button id="country" type="button">Streaming country</button>
+<p>This product uses the TMDB API but is not endorsed or certified by TMDB. Streaming data by JustWatch.</p></footer>
 <script>
 const $ = id => document.getElementById(id);
 let apiKey = '';
@@ -35,6 +44,11 @@ function askKey() {
   try { localStorage.setItem('tmdbKey', apiKey); } catch {}
 }
 
+const load = (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } };
+const save = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} };
+const prefs = load('prefs', { sort: 'new', hide: true, country: 'JO' });
+const cache = new Map();
+
 async function api(path, params = {}) {
   if (!apiKey) askKey();
   const url = new URL('https://api.themoviedb.org/3' + path);
@@ -42,9 +56,13 @@ async function api(path, params = {}) {
   const opts = {};
   if (apiKey.startsWith('eyJ')) opts.headers = { Authorization: 'Bearer ' + apiKey };
   else url.searchParams.set('api_key', apiKey);
+  const id = url.href;
+  if (cache.has(id)) return cache.get(id);
   const r = await fetch(url, opts);
   if (!r.ok) throw new Error(r.status === 401 ? 'TMDB rejected the key.' : 'TMDB error ' + r.status);
-  return r.json();
+  const data = await r.json();
+  cache.set(id, data);
+  return data;
 }
 
 function el(tag, text, cls) {
@@ -100,18 +118,86 @@ async function byCharacter(name) {
   return people.filter(Boolean).sort((a, b) => b.popularity - a.popularity);
 }
 
-let run = 0;
+function age(born, on) {
+  if (!born || !on) return null;
+  const n = Number(on.slice(0, 4)) - Number(born.slice(0, 4)) - (on.slice(5) < born.slice(5) ? 1 : 0);
+  return n >= 0 ? n : null;
+}
+const stars = c => c.vote_count ? '★ ' + c.vote_average.toFixed(1) : '';
+const score = c => c.vote_count >= 50 ? c.vote_average : c.vote_count ? c.vote_average / 100 : 0;
+const minor = c => /uncredited|cameo/i.test(c.character || '') ||
+  (c.media_type === 'tv' ? c.episode_count < 2 : c.order > 15);
+const castOf = (type, id) => api('/' + type + '/' + id + (type === 'tv' ? '/aggregate_credits' : '/credits'));
+
+function remember(name) {
+  const hash = location.hash;
+  save('recent', [{ hash, name }, ...load('recent', []).filter(r => r.hash !== hash)].slice(0, 10));
+}
+function chips(list) {
+  const box = el('div', '', 'chips');
+  for (const r of list) { const a = el('a', r.name); a.href = r.hash; box.append(a); }
+  return box;
+}
+function home() {
+  const list = load('recent', []);
+  if (!list.length) return [];
+  const clear = el('button', 'Clear', 'chip');
+  clear.onclick = () => { save('recent', []); route(); };
+  return [el('h2', 'Recent'), chips(list), clear];
+}
+function controls() {
+  const box = el('div', '', 'chips');
+  const sel = el('select');
+  for (const [v, t] of [['new', 'Newest first'], ['top', 'Highest rated']]) {
+    const o = el('option', t); o.value = v; sel.append(o);
+  }
+  sel.value = prefs.sort;
+  sel.onchange = () => { prefs.sort = sel.value; save('prefs', prefs); route(); };
+  const label = el('label'), tick = el('input');
+  tick.type = 'checkbox'; tick.checked = prefs.hide;
+  tick.onchange = () => { prefs.hide = tick.checked; save('prefs', prefs); route(); };
+  label.append(tick, ' Hide small roles');
+  box.append(sel, label);
+  return box;
+}
+async function watch(type, id) {
+  const d = await api('/' + type + '/' + id + '/watch/providers').catch(() => null);
+  if (!d) return [el('p', 'Could not load streaming info.')];
+  const c = d.results?.[prefs.country];
+  const lines = [['Stream', c?.flatrate], ['Free', c?.free], ['With ads', c?.ads], ['Rent', c?.rent], ['Buy', c?.buy]]
+    .filter(([, l]) => l?.length)
+    .map(([k, l]) => el('p', k + ': ' + l.map(x => x.provider_name).join(', ')));
+  return [el('h2', 'Where to watch (' + prefs.country + ')'),
+    ...(lines.length ? lines : [el('p', 'No options listed.')])];
+}
+function compareButton(type, id, name) {
+  const box = el('div', '', 'chips');
+  const pick = load('pick', null);
+  if (pick && (pick.type !== type || pick.id !== id)) {
+    const a = el('a', 'Shared actors with ' + pick.name);
+    a.href = '#shared/' + pick.type + '-' + pick.id + '/' + type + '-' + id;
+    box.append(a);
+  }
+  const b = el('button', pick?.type === type && pick.id === id ? 'Picked. Now open another title' : 'Compare with another title', 'chip');
+  b.onclick = () => { save('pick', { type, id, name }); route(); };
+  box.append(b);
+  return box;
+}
+
+let run = 0, shown = '';
 async function route() {
   const mine = ++run;
   const [type, raw] = location.hash.slice(1).split('/');
   const out = $('out');
-  if (!type) return out.replaceChildren();
+  $('sug').replaceChildren();
+  if (!type) { shown = ''; $('q').value = ''; return out.replaceChildren(...home()); }
   out.replaceChildren(el('p', 'Loading…'));
   try {
     let nodes;
     if (type === 'search') {
       const q = decodeURIComponent(raw);
       $('q').value = q;
+      remember(q);
       const d = await api('/search/multi', { query: q });
       let failed = false;
       const players = await byCharacter(q).catch(() => { failed = true; return []; });
@@ -119,7 +205,8 @@ async function route() {
       const titles = d.results.filter(r => r.media_type === 'movie' || r.media_type === 'tv');
       nodes = [...row('People', people.map(person)),
         ...row('Movies and TV shows', titles.map(t => ({ type: t.media_type, id: t.id, img: t.poster_path,
-          name: t.title || t.name, sub: (year(t) || 'Upcoming') + (t.media_type === 'tv' ? ' · TV' : ' · Movie') })))];
+          name: t.title || t.name,
+          sub: [year(t) || 'Upcoming', t.media_type === 'tv' ? 'TV' : 'Movie', stars(t)].filter(Boolean).join(' · ') })))];
       const top = d.results[0];
       if (top && top.media_type !== 'person') {
         const credit = top.media_type === 'tv' ? 'aggregate_credits' : 'credits';
@@ -137,34 +224,86 @@ async function route() {
         .filter(c => !/^(self|himself|herself)\b/i.test(c.character || ''))
         .sort((a, b) => date(b).localeCompare(date(a)))
         .filter(c => !seen.has(c.media_type + c.id) && seen.add(c.media_type + c.id));
-      const map = c => ({ type: c.media_type, id: c.id, img: c.poster_path,
-        name: c.title || c.name, sub: year(c) || 'Upcoming' });
+      const map = c => {
+        const released = c.release_date || c.first_air_date;
+        const n = released && released <= new Date().toISOString().slice(0, 10) ? age(p.birthday, released) : null;
+        return { type: c.media_type, id: c.id, img: c.poster_path, name: c.title || c.name,
+          sub: [year(c) || 'Upcoming', stars(c), n === null ? '' : 'age ' + n].filter(Boolean).join(' · ') };
+      };
       const known = [...credits].sort((a, b) => b.vote_count - a.vote_count).slice(0, 15);
+      let list = prefs.hide ? credits.filter(c => !minor(c)) : credits;
+      if (prefs.sort === 'top') list = [...list].sort((a, b) => score(b) - score(a));
+      const now = age(p.birthday, p.deathday || new Date().toISOString().slice(0, 10));
+      if (mine === run) remember(p.name);
       nodes = [el('h2', p.name),
+        ...(now === null ? [] : [el('p', (p.deathday ? 'Died at ' : 'Age ') + now)]),
         ...row('Known for', known.map(map)),
-        ...row('Movies', credits.filter(c => c.media_type === 'movie').map(map)),
-        ...row('TV shows', credits.filter(c => c.media_type === 'tv').map(map))];
+        controls(),
+        ...row('Movies', list.filter(c => c.media_type === 'movie').map(map)),
+        ...row('TV shows', list.filter(c => c.media_type === 'tv').map(map))];
+    } else if (type === 'shared') {
+      const [x, y] = [raw, location.hash.split('/')[2]].map(v => v.split('-'));
+      const [ta, tb, ca, cb] = await Promise.all([api('/' + x[0] + '/' + x[1]), api('/' + y[0] + '/' + y[1]),
+        castOf(...x), castOf(...y)]);
+      const other = new Map(cb.cast.map(c => [c.id, c]));
+      const role = c => c.character || c.roles?.[0]?.character || '?';
+      const both = ca.cast.filter(c => other.has(c.id))
+        .map(c => ({ ...person(c), sub: role(c) + ' / ' + role(other.get(c.id)) }));
+      const title = (ta.title || ta.name) + ' + ' + (tb.title || tb.name);
+      nodes = [el('h2', title), ...(both.length ? row('In both', both) : [el('p', 'No shared actors found.')])];
     } else {
       const credit = type === 'tv' ? 'aggregate_credits' : 'credits';
       const t = await api('/' + type + '/' + raw, { append_to_response: credit });
-      nodes = [el('h2', (t.title || t.name) + ' (' + (year(t) || 'upcoming') + ')'),
-        el('p', t.overview), ...row('Cast', t[credit].cast.slice(0, 40).map(person))];
+      const name = t.title || t.name;
+      if (mine === run) remember(name);
+      nodes = [el('h2', name + ' (' + (year(t) || 'upcoming') + ')'),
+        el('p', [stars(t), t.overview].filter(Boolean).join(' · ')),
+        compareButton(type, Number(raw), name),
+        ...row('Cast', t[credit].cast.slice(0, 40).map(person)),
+        ...await watch(type, raw)];
     }
-    if (mine === run) { out.replaceChildren(...nodes); scrollTo(0, 0); }
+    if (mine === run) {
+      out.replaceChildren(...nodes);
+      if (shown !== location.hash) scrollTo(0, 0);
+      shown = location.hash;
+    }
   } catch (e) {
     if (mine === run) out.replaceChildren(el('p', e.message));
   }
 }
 
+let timer, typed = 0;
+function stopSuggest() { clearTimeout(timer); typed++; $('sug').replaceChildren(); }
+$('q').oninput = () => {
+  stopSuggest();
+  const q = $('q').value.trim(), mine = typed;
+  if (q.length < 2 || !apiKey) return;
+  timer = setTimeout(async () => {
+    const d = await api('/search/multi', { query: q }).catch(() => null);
+    if (!d || mine !== typed) return;
+    $('sug').replaceChildren(...d.results.slice(0, 6).map(r => {
+      const a = el('a', (r.title || r.name) + ' · ' +
+        (r.media_type === 'person' ? 'Person' : (r.media_type === 'tv' ? 'TV ' : 'Movie ') + year(r)));
+      a.href = '#' + r.media_type + '/' + r.id;
+      a.onclick = () => { stopSuggest(); $('q').blur(); };
+      return a;
+    }));
+  }, 350);
+};
 $('f').onsubmit = e => {
   e.preventDefault();
+  stopSuggest();
   const q = $('q').value.trim();
   if (!q) return;
   const h = '#search/' + encodeURIComponent(q);
   location.hash === h ? route() : location.hash = h;
   $('q').blur();
 };
-$('key').onclick = () => { askKey(); route(); };
+$('key').onclick = () => { askKey(); cache.clear(); route(); };
+$('country').onclick = () => {
+  const c = prompt('Two-letter country code, e.g. JO, US, GB', prefs.country)?.trim().toUpperCase();
+  if (/^[A-Z]{2}$/.test(c || '')) { prefs.country = c; save('prefs', prefs); route(); }
+};
 onhashchange = route;
 route();
 </script>
