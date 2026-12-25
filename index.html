@@ -23,6 +23,8 @@ p{line-height:1.5}
 .chips a,button.chip,select{background:var(--card);color:inherit;border:0;border-radius:16px;padding:8px 12px;font-size:14px;text-decoration:none}
 #sug a{display:block;padding:10px 16px;color:inherit;text-decoration:none;border-bottom:1px solid var(--card)}
 label{font-size:14px}label input{flex:none}
+button.chip.clear{display:block;margin:24px 0 0;background:transparent;border:1px solid #d9534f;color:#d9534f}
+footer{display:flex;flex-wrap:wrap;gap:12px}footer p{flex-basis:100%}
 nav{display:flex;gap:8px;margin-bottom:12px}
 button.on{background:#f5c542;color:#121212}
 .ep{display:block;padding:10px 0;color:inherit;text-decoration:none;border-bottom:1px solid var(--card)}footer{margin-top:32px;color:var(--mute);font-size:12px}
@@ -170,16 +172,93 @@ async function actions(item) {
   }
   return box;
 }
+function followBox(item) {
+  const box = el('div', '', 'chips');
+  box.append(toggle('follow', item, '+ Follow', 'Following'));
+  return box;
+}
 function seasons(id, list) {
   if (!list?.length) return [];
   return [el('h2', 'Episodes'), chips(list.map(x => ({ hash: '#season/' + id + '/' + x.season_number, name: x.name })))];
 }
-function home() {
-  const saved = [...row('Watchlist', Object.values(load('watch', {})).reverse()),
+const today = () => new Date().toLocaleDateString('en-CA');
+const soft = promise => promise.catch(() => null);
+let pickGenre = '', pickDecade = '';
+
+async function genreNames() {
+  const [m, t] = await Promise.all([soft(api('/genre/movie/list')), soft(api('/genre/tv/list'))]);
+  return new Map([...(m?.genres || []), ...(t?.genres || [])].map(g => [g.id, g.name]));
+}
+// Each entry needs .genres (ids) and .year
+async function filters(entries) {
+  const names = await genreNames();
+  const pick = (value, all, options, set) => {
+    const sel = el('select');
+    for (const [v, t] of [['', all], ...options]) { const o = el('option', t); o.value = v; sel.append(o); }
+    sel.value = value;
+    sel.onchange = () => { set(sel.value); route(); };
+    return sel;
+  };
+  const genres = [...new Set(entries.flatMap(e => e.genres))].filter(g => names.has(g))
+    .map(g => [String(g), names.get(g)]).sort((a, b) => a[1].localeCompare(b[1]));
+  const decades = [...new Set(entries.map(e => e.year.slice(0, 3)).filter(Boolean))].sort().reverse()
+    .map(d => [d, d + '0s']);
+  const box = el('div', '', 'chips');
+  box.append(pick(pickGenre, 'All genres', genres, v => pickGenre = v),
+    pick(pickDecade, 'All years', decades, v => pickDecade = v));
+  return box;
+}
+const passes = e => (!pickGenre || e.genres.includes(Number(pickGenre))) && (!pickDecade || e.year.startsWith(pickDecade));
+
+async function watchlist() {
+  const saved = Object.values(load('watch', {})).reverse();
+  if (!saved.length) return [];
+  const entries = await Promise.all(saved.map(async it => {
+    const d = await soft(api('/' + it.type + '/' + it.id, { append_to_response: 'watch/providers' }));
+    const c = d?.['watch/providers']?.results?.[prefs.country];
+    const on = [...new Set([c?.flatrate, c?.free, c?.ads].flatMap(l => l || []).map(x => x.provider_name))];
+    return { it, d, on, genres: (d?.genres || []).map(g => g.id), year: (d ? year(d) : it.sub) || '' };
+  }));
+  const next = entries.filter(e => e.d?.next_episode_to_air)
+    .sort((a, b) => (a.d.next_episode_to_air.air_date || '9999').localeCompare(b.d.next_episode_to_air.air_date || '9999'))
+    .map(({ it, d }) => {
+      const n = d.next_episode_to_air;
+      const a = el('a', it.name + ': S' + n.season_number + ' E' + n.episode_number + ' · ' + (n.air_date || 'date unknown'), 'ep');
+      a.href = '#tv/' + it.id;
+      return a;
+    });
+  const cards = entries.filter(passes).map(({ it, d, on }) =>
+    ({ ...it, sub: !d ? it.sub : on.length ? on.slice(0, 2).join(', ') : 'Not streaming' }));
+  return [...(next.length ? [el('h2', 'Next episodes'), ...next] : []),
+    ...(cards.length ? row('Watchlist', cards) : [el('h2', 'Watchlist'), el('p', 'Nothing matches the filters.')]),
+    await filters(entries)];
+}
+async function upcoming() {
+  const list = Object.values(load('follow', {}));
+  if (!list.length) return [];
+  const found = new Map();
+  await Promise.all(list.map(async who => {
+    const p = await soft(api('/person/' + who.id, { append_to_response: 'combined_credits' }));
+    const all = [...(p?.combined_credits.cast || []), ...(p?.combined_credits.crew || []).filter(c => c.job === 'Director')];
+    for (const c of all) {
+      const when = c.release_date || c.first_air_date;
+      if (!when || when < today() || (c.genre_ids || []).some(g => g === 10763 || g === 10767)) continue;
+      found.set(c.media_type + c.id, { type: c.media_type, id: c.id, img: c.poster_path,
+        name: c.title || c.name, when, sub: when + ' · ' + who.name });
+    }
+  }));
+  const cards = [...found.values()].sort((a, b) => a.when.localeCompare(b.when));
+  return cards.length ? row('Upcoming releases', cards)
+    : [el('h2', 'Upcoming releases'), el('p', 'Nothing dated yet from people you follow.')];
+}
+
+async function home() {
+  const saved = [...await upcoming(), ...await watchlist(),
+    ...row('Following', Object.values(load('follow', {}))),
     ...row('Seen', Object.values(load('seen', {})).reverse())];
   const list = load('recent', []);
   if (!list.length) return saved;
-  const clear = el('button', 'Clear', 'chip');
+  const clear = el('button', 'Clear history', 'chip clear');
   clear.onclick = () => { save('recent', []); route(); };
   return [...saved, el('h2', 'Recent'), chips(list), clear];
 }
@@ -228,7 +307,13 @@ async function route() {
   const [type, raw, extra] = location.hash.slice(1).split('/');
   const out = $('out');
   $('sug').replaceChildren();
-  if (!type) { shown = ''; $('q').value = ''; return out.replaceChildren(...home()); }
+  if (location.hash !== shown) pickGenre = pickDecade = '';
+  if (!type) {
+    shown = ''; $('q').value = '';
+    const nodes = await home();
+    if (mine === run) out.replaceChildren(...nodes);
+    return;
+  }
   out.replaceChildren(el('p', 'Loading…'));
   try {
     let nodes;
@@ -268,17 +353,37 @@ async function route() {
         return { type: c.media_type, id: c.id, img: c.poster_path, name: c.title || c.name,
           sub: [year(c) || 'Upcoming', stars(c), n === null ? '' : 'age ' + n].filter(Boolean).join(' · ') };
       };
-      const known = [...credits].sort((a, b) => b.vote_count - a.vote_count).slice(0, 15);
-      let list = prefs.hide ? credits.filter(c => !minor(c)) : credits;
-      if (prefs.sort === 'top') list = [...list].sort((a, b) => score(b) - score(a));
+      const tidy = list => {
+        const ids = new Set();
+        return [...list].sort((a, b) => date(b).localeCompare(date(a)))
+          .filter(c => !ids.has(c.media_type + c.id) && ids.add(c.media_type + c.id));
+      };
+      const crew = p.combined_credits.crew || [];
+      const directed = tidy(crew.filter(c => c.job === 'Director'));
+      const written = tidy(crew.filter(c => c.department === 'Writing'));
+      const produced = tidy(crew.filter(c => c.department === 'Production' && /producer/i.test(c.job)));
+      const main = p.known_for_department === 'Directing' ? directed
+        : p.known_for_department === 'Writing' ? written : credits;
+      const known = [...main].sort((a, b) => b.vote_count - a.vote_count).slice(0, 15);
+      const facts = c => ({ genres: c.genre_ids || [], year: year(c) });
+      const view = list => {
+        const out = list.filter(c => passes(facts(c)));
+        return prefs.sort === 'top' ? out.sort((a, b) => score(b) - score(a)) : out;
+      };
+      const list = view(prefs.hide ? credits.filter(c => !minor(c)) : credits);
+      const bar = await filters([...credits, ...directed, ...written, ...produced].map(facts));
       const now = age(p.birthday, p.deathday || new Date().toISOString().slice(0, 10));
       if (mine === run) remember(p.name);
       nodes = [el('h2', p.name),
         ...(now === null ? [] : [el('p', (p.deathday ? 'Died at ' : 'Age ') + now)]),
+        followBox({ type: 'person', id: p.id, name: p.name, img: p.profile_path, sub: p.known_for_department || '' }),
         ...row('Known for', known.map(map)),
-        controls(),
+        controls(), bar,
         ...row('Movies', list.filter(c => c.media_type === 'movie').map(map)),
-        ...row('TV shows', list.filter(c => c.media_type === 'tv').map(map))];
+        ...row('TV shows', list.filter(c => c.media_type === 'tv').map(map)),
+        ...row('Directed', view(directed).map(map)),
+        ...row('Written', view(written).map(map)),
+        ...row('Produced', view(produced).map(map))];
     } else if (type === 'season') {
       const [show, d] = await Promise.all([api('/tv/' + raw), api('/tv/' + raw + '/season/' + extra)]);
       nodes = [el('h2', show.name + ': ' + d.name), ...d.episodes.map(e => {
@@ -311,6 +416,9 @@ async function route() {
         el('p', [stars(t), t.overview].filter(Boolean).join(' · ')),
         await actions({ type, id: Number(raw), name, img: t.poster_path, sub: year(t) }),
         compareButton(type, Number(raw), name),
+        ...row(type === 'tv' ? 'Created by' : 'Director',
+          (type === 'tv' ? t.created_by || [] : (t[credit].crew || []).filter(c => c.job === 'Director'))
+            .map(c => ({ type: 'person', id: c.id, img: c.profile_path, name: c.name, sub: '' }))),
         ...row('Cast', t[credit].cast.slice(0, 40).map(person)),
         ...seasons(raw, t.seasons),
         ...await watch(type, raw)];
@@ -365,7 +473,7 @@ $('share').onclick = async () => {
     else { await navigator.clipboard.writeText(location.href); alert('Link copied'); }
   } catch {}
 };
-const shapes = { watch: {}, seen: {}, recent: [], prefs: {} };
+const shapes = { follow: {}, watch: {}, seen: {}, recent: [], prefs: {} };
 $('export').onclick = () => {
   const data = Object.fromEntries(Object.entries(shapes).map(([k, d]) => [k, load(k, d)]));
   const a = el('a');
