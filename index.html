@@ -22,15 +22,22 @@ p{line-height:1.5}
 .chips{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0}
 .chips a,button.chip,select{background:var(--card);color:inherit;border:0;border-radius:16px;padding:8px 12px;font-size:14px;text-decoration:none}
 #sug a{display:block;padding:10px 16px;color:inherit;text-decoration:none;border-bottom:1px solid var(--card)}
-label{font-size:14px}label input{flex:none}footer{margin-top:32px;color:var(--mute);font-size:12px}
+label{font-size:14px}label input{flex:none}
+nav{display:flex;gap:8px;margin-bottom:12px}
+button.on{background:#f5c542;color:#121212}
+.ep{display:block;padding:10px 0;color:inherit;text-decoration:none;border-bottom:1px solid var(--card)}footer{margin-top:32px;color:var(--mute);font-size:12px}
 </style>
 </head>
 <body>
+<nav><button id="back" class="chip" type="button">‹ Back</button><button id="home" class="chip" type="button">Home</button><button id="share" class="chip" type="button">Share</button></nav>
 <form id="f"><input id="q" type="search" placeholder="Actor, title or character" autocomplete="off"><button>Search</button></form>
 <div id="sug"></div>
 <main id="out"></main>
 <footer><button id="key" type="button">Change API key</button>
 <button id="country" type="button">Streaming country</button>
+<button id="export" type="button">Export backup</button>
+<button id="import" type="button">Import backup</button>
+<input id="file" type="file" accept=".json,application/json" hidden>
 <p>This product uses the TMDB API but is not endorsed or certified by TMDB. Streaming data by JustWatch.</p></footer>
 <script>
 const $ = id => document.getElementById(id);
@@ -72,8 +79,10 @@ function el(tag, text, cls) {
   return e;
 }
 
+const keyOf = it => it.type + '-' + it.id;
 function row(title, items) {
   if (!items.length) return [];
+  const seen = load('seen', {});
   const box = el('div', '', 'row');
   for (const it of items) {
     const a = el('a', '', 'card');
@@ -85,7 +94,7 @@ function row(title, items) {
       img.alt = '';
       a.append(img);
     } else a.append(el('div', '', 'ph'));
-    a.append(el('span', it.name), el('small', it.sub));
+    a.append(el('span', it.name), el('small', (seen[keyOf(it)] ? '✓ Seen · ' : '') + (it.sub || '')));
     box.append(a);
   }
   return [el('h2', title), box];
@@ -138,12 +147,41 @@ function chips(list) {
   for (const r of list) { const a = el('a', r.name); a.href = r.hash; box.append(a); }
   return box;
 }
+function toggle(store, item, off, on) {
+  const b = el('button', load(store, {})[keyOf(item)] ? on : off, load(store, {})[keyOf(item)] ? 'chip on' : 'chip');
+  b.onclick = () => {
+    const all = load(store, {});
+    if (all[keyOf(item)]) delete all[keyOf(item)]; else all[keyOf(item)] = item;
+    save(store, all); route();
+  };
+  return b;
+}
+async function actions(item) {
+  const box = el('div', '', 'chips');
+  box.append(toggle('watch', item, '+ Watchlist', 'In watchlist'), toggle('seen', item, 'Mark seen', '✓ Seen'));
+  const v = await api('/' + item.type + '/' + item.id + '/videos').catch(() => null);
+  const list = (v?.results || []).filter(x => x.site === 'YouTube' && x.type === 'Trailer');
+  const t = list.find(x => x.official) || list[0];
+  if (t) {
+    const a = el('a', '▶ Trailer');
+    a.href = 'https://www.youtube.com/watch?v=' + encodeURIComponent(t.key);
+    a.target = '_blank'; a.rel = 'noopener';
+    box.append(a);
+  }
+  return box;
+}
+function seasons(id, list) {
+  if (!list?.length) return [];
+  return [el('h2', 'Episodes'), chips(list.map(x => ({ hash: '#season/' + id + '/' + x.season_number, name: x.name })))];
+}
 function home() {
+  const saved = [...row('Watchlist', Object.values(load('watch', {})).reverse()),
+    ...row('Seen', Object.values(load('seen', {})).reverse())];
   const list = load('recent', []);
-  if (!list.length) return [];
+  if (!list.length) return saved;
   const clear = el('button', 'Clear', 'chip');
   clear.onclick = () => { save('recent', []); route(); };
-  return [el('h2', 'Recent'), chips(list), clear];
+  return [...saved, el('h2', 'Recent'), chips(list), clear];
 }
 function controls() {
   const box = el('div', '', 'chips');
@@ -187,7 +225,7 @@ function compareButton(type, id, name) {
 let run = 0, shown = '';
 async function route() {
   const mine = ++run;
-  const [type, raw] = location.hash.slice(1).split('/');
+  const [type, raw, extra] = location.hash.slice(1).split('/');
   const out = $('out');
   $('sug').replaceChildren();
   if (!type) { shown = ''; $('q').value = ''; return out.replaceChildren(...home()); }
@@ -241,6 +279,19 @@ async function route() {
         controls(),
         ...row('Movies', list.filter(c => c.media_type === 'movie').map(map)),
         ...row('TV shows', list.filter(c => c.media_type === 'tv').map(map))];
+    } else if (type === 'season') {
+      const [show, d] = await Promise.all([api('/tv/' + raw), api('/tv/' + raw + '/season/' + extra)]);
+      nodes = [el('h2', show.name + ': ' + d.name), ...d.episodes.map(e => {
+        const a = el('a', e.episode_number + '. ' + e.name, 'ep');
+        a.href = '#episode/' + raw + '/' + extra + '-' + e.episode_number;
+        return a;
+      })];
+    } else if (type === 'episode') {
+      const [n, num] = extra.split('-');
+      const path = '/tv/' + raw + '/season/' + n + '/episode/' + num;
+      const [e, c] = await Promise.all([api(path), api(path + '/credits')]);
+      nodes = [el('h2', 'S' + n + ' E' + num + ': ' + e.name), el('p', e.overview),
+        ...row('Main cast', c.cast.map(person)), ...row('Guest stars', (c.guest_stars || []).map(person))];
     } else if (type === 'shared') {
       const [x, y] = [raw, location.hash.split('/')[2]].map(v => v.split('-'));
       const [ta, tb, ca, cb] = await Promise.all([api('/' + x[0] + '/' + x[1]), api('/' + y[0] + '/' + y[1]),
@@ -258,8 +309,10 @@ async function route() {
       if (mine === run) remember(name);
       nodes = [el('h2', name + ' (' + (year(t) || 'upcoming') + ')'),
         el('p', [stars(t), t.overview].filter(Boolean).join(' · ')),
+        await actions({ type, id: Number(raw), name, img: t.poster_path, sub: year(t) }),
         compareButton(type, Number(raw), name),
         ...row('Cast', t[credit].cast.slice(0, 40).map(person)),
+        ...seasons(raw, t.seasons),
         ...await watch(type, raw)];
     }
     if (mine === run) {
@@ -304,6 +357,36 @@ $('country').onclick = () => {
   const c = prompt('Two-letter country code, e.g. JO, US, GB', prefs.country)?.trim().toUpperCase();
   if (/^[A-Z]{2}$/.test(c || '')) { prefs.country = c; save('prefs', prefs); route(); }
 };
+$('back').onclick = () => history.back();
+$('home').onclick = () => { stopSuggest(); location.hash ? location.hash = '' : route(); };
+$('share').onclick = async () => {
+  try {
+    if (navigator.share) await navigator.share({ title: 'Filmography', url: location.href });
+    else { await navigator.clipboard.writeText(location.href); alert('Link copied'); }
+  } catch {}
+};
+const shapes = { watch: {}, seen: {}, recent: [], prefs: {} };
+$('export').onclick = () => {
+  const data = Object.fromEntries(Object.entries(shapes).map(([k, d]) => [k, load(k, d)]));
+  const a = el('a');
+  a.href = URL.createObjectURL(new Blob([JSON.stringify(data)], { type: 'application/json' }));
+  a.download = 'filmography-backup.json';
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+};
+$('import').onclick = () => $('file').click();
+$('file').onchange = async () => {
+  try {
+    const data = JSON.parse(await $('file').files[0].text());
+    if (!data.watch || !data.seen) throw new Error();
+    if (!confirm('Replace your current lists with this backup?')) return;
+    for (const k of Object.keys(shapes)) if (data[k]) save(k, data[k]);
+    Object.assign(prefs, data.prefs);
+    route();
+  } catch { alert('That is not a valid backup file.'); }
+  finally { $('file').value = ''; }
+};
+if (globalThis.navigator?.serviceWorker) navigator.serviceWorker.register('sw.js').catch(() => {});
 onhashchange = route;
 route();
 </script>
