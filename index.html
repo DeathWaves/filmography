@@ -19,7 +19,7 @@ p{line-height:1.5}footer{margin-top:32px;color:var(--mute);font-size:12px}
 </style>
 </head>
 <body>
-<form id="f"><input id="q" type="search" placeholder="Actor name" autocomplete="off"><button>Search</button></form>
+<form id="f"><input id="q" type="search" placeholder="Actor, title or character" autocomplete="off"><button>Search</button></form>
 <main id="out"></main>
 <footer><button id="key" type="button">Change API key</button>
 <p>This product uses the TMDB API but is not endorsed or certified by TMDB.</p></footer>
@@ -78,6 +78,28 @@ const date = c => c.release_date || c.first_air_date || '9999';
 const person = p => ({ type: 'person', id: p.id, img: p.profile_path, name: p.name,
   sub: p.character || p.roles?.[0]?.character || p.known_for_department || '' });
 
+async function wiki(url) {
+  const r = await fetch(url, { signal: AbortSignal.timeout(8000) });
+  if (!r.ok) throw new Error('Wikidata error ' + r.status);
+  return r.json();
+}
+
+// Actors who played a character, via Wikidata
+async function byCharacter(name) {
+  const found = await wiki('https://www.wikidata.org/w/api.php?' + new URLSearchParams({
+    action: 'wbsearchentities', search: name, language: 'en', limit: 7, format: 'json', origin: '*' }));
+  if (!found.search.length) return [];
+  const ids = found.search.map(x => 'wd:' + x.id).join(' ');
+  const query = `SELECT DISTINCT ?tmdb WHERE {
+    VALUES ?c { ${ids} }
+    { ?s pq:P453 ?c . { ?s ps:P161 ?a } UNION { ?s ps:P725 ?a } } UNION { ?c wdt:P175 ?a }
+    ?a wdt:P4985 ?tmdb .
+  } LIMIT 20`;
+  const data = await wiki('https://query.wikidata.org/sparql?' + new URLSearchParams({ query, format: 'json' }));
+  const people = await Promise.all(data.results.bindings.map(b => api('/person/' + b.tmdb.value).catch(() => null)));
+  return people.filter(Boolean).sort((a, b) => b.popularity - a.popularity);
+}
+
 let run = 0;
 async function route() {
   const mine = ++run;
@@ -90,8 +112,23 @@ async function route() {
     if (type === 'search') {
       const q = decodeURIComponent(raw);
       $('q').value = q;
-      const d = await api('/search/person', { query: q });
-      nodes = d.results.length ? row('People', d.results.map(person)) : [el('p', 'No one found.')];
+      const d = await api('/search/multi', { query: q });
+      let failed = false;
+      const players = await byCharacter(q).catch(() => { failed = true; return []; });
+      const people = d.results.filter(r => r.media_type === 'person');
+      const titles = d.results.filter(r => r.media_type === 'movie' || r.media_type === 'tv');
+      nodes = [...row('People', people.map(person)),
+        ...row('Movies and TV shows', titles.map(t => ({ type: t.media_type, id: t.id, img: t.poster_path,
+          name: t.title || t.name, sub: (year(t) || 'Upcoming') + (t.media_type === 'tv' ? ' · TV' : ' · Movie') })))];
+      const top = d.results[0];
+      if (top && top.media_type !== 'person') {
+        const credit = top.media_type === 'tv' ? 'aggregate_credits' : 'credits';
+        const c = await api('/' + top.media_type + '/' + top.id + '/' + credit);
+        nodes.unshift(...row('Cast of ' + (top.title || top.name), c.cast.slice(0, 40).map(person)));
+      }
+      nodes.unshift(...row('Played "' + q + '"', players.map(person)));
+      if (failed) nodes.push(el('p', 'Character search did not respond. Try again.'));
+      if (!nodes.length) nodes = [el('p', 'Nothing found.')];
     } else if (type === 'person') {
       const p = await api('/person/' + raw, { append_to_response: 'combined_credits' });
       const seen = new Set();
